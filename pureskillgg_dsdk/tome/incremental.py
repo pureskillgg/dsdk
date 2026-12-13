@@ -50,7 +50,8 @@ from .constants import get_page_path_fs
 SIGNATURES_FIELD = "signatures"
 RESUME_FIELD = "resume"
 
-_PAGE_FILE = re.compile(r"^(?:rewrite_)?(?:dataframe|keyset)_\d{5}$")  # rewrite_ is the staged copy of a page the narrowing changed
+# rewrite_ is the staged copy of a page the narrowing changed.
+_PAGE_FILE = re.compile(r"^(?:rewrite_)?(?:dataframe|keyset)_\d{5}$")
 _INDEX_COLUMN = "__index_level_0__"
 _KEYSET_COLUMN = "_"
 
@@ -166,6 +167,9 @@ def remove_orphans(folder, manifest) -> list:
     temporary files of a manifest or page write that never finished. They are
     what a build that stopped between moving its pages and listing them
     leaves, or what a rewritten page replaced. Returns the names removed.
+
+    A file another process holds open (on Windows) is left: it is unlisted,
+    so the next build removes it. Any other error raises.
     """
     listed = {
         os.path.basename(page[subtype]["key"])
@@ -181,7 +185,8 @@ def remove_orphans(folder, manifest) -> list:
         if _PAGE_FILE.match(entry.name) or entry.name.endswith(".tmp"):
             try:
                 os.remove(entry.path)
-            except FileNotFoundError:
+            except (FileNotFoundError, PermissionError):
+                # Gone already, or held open (Windows): any other error surfaces.
                 continue
             removed.append(entry.name)
     return sorted(removed)
