@@ -92,8 +92,8 @@ it; a match given twice, or declared by two manifests, is added once. Then:
   of one of its columns (for instance a new `int16` match widens an `int8` column that an old `int64` match had narrowed), as a whole
   file written beside it first, then renamed over the old page; a value that does not fit raises `NarrowingError` before anything in the
   collection has changed;
-* the header is read, joined with the new rows as the builder joins any rows, and written again as page 0 (so tools that read
-  `header/keyset_00000` keep working);
+* the header is read, joined with the new rows as the builder joins any rows, and written as one new page, numbered after the old
+  one; the manifest that lists it replaces the old one in one atomic step (the readers follow the manifest, never a page file by name);
 * the header copy (`<tome>/header/`) of every extended channel tome is regenerated for the union of keys, as a new page;
 * a channel the collection has no tome for yet (or a partial one) is built over all matches, as in a fresh build;
 * a call with nothing new reads no match and writes nothing; it removes the files a stopped extension left (below).
@@ -121,19 +121,22 @@ collection is untouched when it does). Then, per extended channel tome, in this 
 3. the header copy is written as a new page and its manifest replaced (atomically);
 4. **the channel manifest is replaced (atomically): the new pages count from here**; the files it no longer lists are removed.
 
-After all channels, the header: page 0's rows file is replaced, then its keyset file (the list of matches), then the manifest.
+After all channels, the header: its new page files are moved in beside the old page, then the manifest that lists only the new page
+replaces the old one (atomically), and the old page's files are removed.
 
 The channels come **before** the header because the header is the list of matches: a build that stops after some channels committed
-finds the new matches still missing from the header, adds them again to the channels that lack them (the channels that hold them take
-nothing twice: their keysets are the ledger) and then to the header. Stopping at any point therefore leaves every tome readable and
+leaves matches in those channels that the header lacks. Every `extend` call first adds those to the header, whatever matches it is
+offered (`keys` may leave them out, or they may have left the collection): it reads each one's header row again, or, when its files
+are gone, takes the row from the header copy of a channel tome that holds it (written before that tome's manifest, so it has it).
+The channels that hold them take nothing twice (their keysets are the ledger); new matches on offer go to every channel as usual. Stopping at any point therefore leaves every tome readable and
 whole (`isComplete` is never set to `False` on an extended tome); the states a stop can leave, and what the next call does:
 
 | Stopped | State | Next call |
 | --- | --- | --- |
 | while reading, or while computing the plan | collection as it was; staging folder | `extend` again (or `resume=True` to keep the staged pages) |
 | between moving pages and the channel manifest | collection as it was, plus unlisted page files | removes them, builds again |
-| after some channel manifests | those channels hold the new matches, the header does not | adds the new matches to the header and the other channels |
-| while replacing the header | header rows may include the new matches while its keyset does not | rows not in the keyset are dropped, the new matches are read again |
+| after some channel manifests | those channels hold the new matches, the header does not | adds them to the header even if not offered again; new matches on offer go to the channels that lack them |
+| while replacing the header | the old header, whole, plus unlisted new page files | removes them, as after some channel manifests |
 | after the header | complete; unlisted files and staging may remain | removes them |
 
 The header copy is written before the channel manifest, so after a stop it may list more matches than the tome, never fewer.
@@ -148,6 +151,11 @@ use the collection only when the run that extends it has finished (the project d
   damaged elsewhere is not detected.
 * Extending a tome that dsdk 4.1.1 wrote works, but its narrowing is recovered from its pages (see `signatures`).
 * `extend` never removes a match; a match removed from the collection stays in the tomes. `keys` can only add.
+* `extend` takes a match's header key to be the path of its manifest under the collection (as `create_header_tome` keys it). A
+  match whose manifest declares another key has its manifest read on every call; nothing is added twice.
+* A match a stopped extension left in the channels, whose files are gone by the next call, gets its header row from a channel's
+  header copy. That copy went through pandas, so a column type can differ from the row a fresh read gives (the narrowing joins
+  them). A channel built from scratch in that call can't read the match, so it has no rows for it.
 * Nothing is stored about channels that no match has; a call that names a channel with no tome rebuilds it over all matches each time
   (the project driver remembers such channels).
 * The matches of a channel tome are listed in the order added, so after an extension it is not sorted by key.

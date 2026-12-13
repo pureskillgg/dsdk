@@ -524,12 +524,13 @@ def test_extend_equals_a_build_of_all_the_matches(
                 )
                 assert after[relative] == before[relative]
     assert extended.header.manifest["id"] == first_header_id
-    # The header stays one page, number 0, as tools that read keyset_00000 expect.
-    assert [p["number"] for p in extended.header.manifest["pages"]] == [0]
+    # The header is one new page, numbered after the old one, which the manifest
+    # replaced in one atomic step; the old page's files are gone.
+    assert [p["number"] for p in extended.header.manifest["pages"]] == [1]
     header_folder = os.path.join(str(tmp_path / "tomes"), "tome", DS_TYPE, HEADER)
     assert sorted(os.listdir(header_folder)) == [
-        "dataframe_00000",
-        "keyset_00000",
+        "dataframe_00001",
+        "keyset_00001",
         "tome",
     ]
     assert unlisted(tmp_path / "tomes") == []
@@ -739,33 +740,118 @@ def test_extend_publishes_a_new_channel_before_the_header(
     assert kinds.index("channel") < kinds.index("header")
 
 
-def test_extend_stopped_between_the_header_files_is_repaired_by_the_next_run(
+def test_extend_stopped_before_the_header_manifest_leaves_the_old_header(
     tmp_path, arrival, drift_collection, monkeypatch
 ):
-    # The header's page 0 is replaced file by file (rows, then keyset). A stop
-    # between the two must leave a collection that the next extension repairs.
+    # The header's new page files go in beside the old ones; only the manifest
+    # replace switches to them. A stop before it leaves the old header whole.
+    reference = build(
+        make_curator(tmp_path / "reference", drift_collection), tome_name=BASIC
+    )
+    curator = make_curator(tmp_path / "tomes", arrival.root)
+    first = build(curator, tome_name=BASIC)
+    old_keys = first.header.get_keyset()
+    old_rows = frame(first.header)
+    arrival.arrive()
+    real_write = TomeWriterFs.write_manifest
+
+    def stop_at_the_header(self, manifest, *args, **kwargs):
+        if manifest.get("tome") == HEADER and manifest.get("extendedAt"):
+            raise RuntimeError("stopped before the header manifest")
+        return real_write(self, manifest, *args, **kwargs)
+
+    monkeypatch.setattr(TomeWriterFs, "write_manifest", stop_at_the_header)
+    with pytest.raises(RuntimeError, match="stopped before the header manifest"):
+        build(curator, tome_name=BASIC, behavior_if_complete="extend")
+    monkeypatch.setattr(TomeWriterFs, "write_manifest", real_write)
+
+    header = curator.get_header_loader()
+    assert header.get_keyset() == old_keys
+    pd.testing.assert_frame_equal(frame(header), old_rows)
+    repaired = build(curator, tome_name=BASIC, behavior_if_complete="extend")
+    assert_same_collection(repaired, reference)
+    assert unlisted(tmp_path / "tomes") == []
+
+
+def stop_before_the_header(curator, monkeypatch, **kwargs):
+    """Run an extension that commits the channels and stops before the header."""
+    real = builder._Build._commit_header
+
+    def stop(self, header, state):
+        raise RuntimeError("stopped before the header")
+
+    monkeypatch.setattr(builder._Build, "_commit_header", stop)
+    with pytest.raises(RuntimeError, match="stopped before the header"):
+        build(curator, tome_name=BASIC, behavior_if_complete="extend", **kwargs)
+    monkeypatch.setattr(builder._Build, "_commit_header", real)
+
+
+def assert_header_lists_every_match(result):
+    header = set(result.header.get_keyset())
+    for channel, loader in result.tomes.items():
+        held = set(loader.get_keyset())
+        assert held <= header, f"{channel} holds {sorted(held - header)}"
+    assert len(frame(result.header)) == len(result.header.get_keyset())
+
+
+def test_extend_after_a_stop_lists_the_matches_held_when_offered_fewer(
+    tmp_path, arrival, drift_collection, monkeypatch
+):
+    # The stopped run committed the channels with m03..m05; the next run is
+    # offered only the old matches. It adds m03..m05 to the header anyway.
     reference = build(
         make_curator(tmp_path / "reference", drift_collection), tome_name=BASIC
     )
     curator = make_curator(tmp_path / "tomes", arrival.root)
     build(curator, tome_name=BASIC)
     arrival.arrive()
-    real_replace = builder.replace_file
+    stop_before_the_header(curator, monkeypatch)
+    reads = count_reads(monkeypatch)
 
-    def stop_before_the_keyset(source, destination, *args, **kwargs):
-        if os.path.basename(str(destination)) == "keyset_00000" and "header" in str(
-            destination
-        ):
-            raise RuntimeError("stopped between the header files")
-        return real_replace(source, destination, *args, **kwargs)
+    again = build(
+        curator,
+        tome_name=BASIC,
+        behavior_if_complete="extend",
+        keys=keys_of(arrival.root, FIRST),
+    )
 
-    monkeypatch.setattr(builder, "replace_file", stop_before_the_keyset)
-    with pytest.raises(RuntimeError, match="stopped between the header files"):
-        build(curator, tome_name=BASIC, behavior_if_complete="extend")
-    monkeypatch.setattr(builder, "replace_file", real_replace)
+    assert_header_lists_every_match(again)
+    # The held matches' header rows are read; no channel reads them again.
+    assert sorted(reads) == ["header"] * 3
+    assert_same_collection(again, reference)
 
-    repaired = build(curator, tome_name=BASIC, behavior_if_complete="extend")
-    assert_same_collection(repaired, reference)
+
+def test_extend_after_a_stop_keeps_a_held_match_whose_files_are_gone(
+    tmp_path, arrival, drift_collection, monkeypatch
+):
+    # The stopped run committed the channels with m03..m05, then m05 left the
+    # collection. An extension never removes a match: m05 stays in the
+    # channels, and its header row comes from a channel's header copy.
+    reference = build(
+        make_curator(tmp_path / "reference", drift_collection), tome_name=BASIC
+    )
+    curator = make_curator(tmp_path / "tomes", arrival.root)
+    build(curator, tome_name=BASIC)
+    arrival.arrive()
+    stop_before_the_header(curator, monkeypatch)
+    folder = match_folders(arrival.root)["m05"]
+    shutil.rmtree(os.path.join(str(arrival.root), *folder.split("/")))
+    log = RecordingLogger()
+
+    again = build(
+        make_curator(tmp_path / "tomes", arrival.root, log=log),
+        tome_name=BASIC,
+        behavior_if_complete="extend",
+    )
+
+    assert_header_lists_every_match(again)
+    assert set(again.header.get_keyset()) == set(reference.header.get_keyset())
+    rows = frame(again.header).set_index("key").sort_index()
+    expected = frame(reference.header).set_index("key").sort_index()
+    pd.testing.assert_frame_equal(rows, expected[rows.columns])
+    assert log.named(
+        "Channel tomes hold matches the header lacks: adding them to it"
+    ) == [{"matches": 3, "matches_gone_from_collection": 1}]
 
 
 def test_extend_stopped_after_the_channels_and_before_the_header_is_repaired(
@@ -1093,9 +1179,9 @@ def test_extend_stopped_at_any_step_of_the_commit_leaves_whole_tomes_and_is_comp
         header = curator.get_header_loader()
         assert header.manifest["isComplete"] is True
         assert set(header.get_keyset()) in (first_keys, all_keys)
-        # The header's rows are replaced before its keyset, which lists the
-        # matches, so the rows may be ahead of the keyset, never behind.
-        assert len(header.get_keyset()) <= len(frame(header)) <= len(all_keys)
+        # The header's page is switched in one manifest replace: its rows and
+        # its keyset, which lists the matches, are of one generation.
+        assert len(frame(header)) == len(header.get_keyset())
         for channel in scenario.channels:
             loader = curator.get_loader(f"basic_{channel}")
             assert loader.manifest["isComplete"] is True

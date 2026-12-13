@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/)
 and this project adheres to [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+
+- `build_basic_tomes(..., resume=True)` continues an interrupted build: it keeps the staging folder (`tome/<ds_type>/.building/<header>/`) and reads only the matches and channels its staged pages lack. Off by default; `PURESKILLGG_TOME_RESUME` sets it from the environment.
+- `build_basic_tomes(..., behavior_if_complete="extend")` adds matches that arrived after a complete build: new pages for the new matches, the narrowing worked out over the old and new matches, the header replaced by a new page in one atomic manifest replace. Needs a `tome_name` without `{dates}`. A call that stopped partway is completed by the next one, which first adds to the header every match a channel tome holds, even one no longer offered or no longer in the collection. `PURESKILLGG_TOME_BEHAVIOR_IF_COMPLETE` sets it from the environment.
+- Tome manifests carry `signatures` (the schemas of their matches) and, while staged, `resume`. Both are additive; readers ignore them.
+- `docs/incremental-tomes.md`: the on-disk contract and the crash-safety argument.
+
+### Changed
+
+- Every `TomeWriterFs` write, `make_tome`'s included, is all-or-nothing: the file is written beside its destination, fsynced, then renamed over it, retrying the rename on Windows while another process holds the file.
+
 ## 4.1.2
 
 ### Changed

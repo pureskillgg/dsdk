@@ -599,9 +599,10 @@ class _Build:
         (not listed yet), its header copy is written as a new page, and its
         manifest is replaced in one atomic step, which adds the pages. The
         channels come first and the header last: the header is the list of
-        matches, so a build that stops in between finds the new matches
-        missing from it and adds them again, and the channels that already
-        hold them take nothing twice.
+        matches, so a build that stops in between leaves matches in the
+        channels that the header lacks. Every run adds those to the header
+        first, whatever matches it is offered (see `_unlisted_keys`), and
+        the channels that already hold them take nothing twice.
         """
         header_state = self._published_state(self._header_name, header_loader)
         old_keys, dropped = dedupe(header_state.keys)
@@ -612,22 +613,36 @@ class _Build:
         names = tome_names(self._tome_name, self._columns, None, self._header_name)
         self._tidy(self._header_name, header_state.manifest)
         extend, build = self._plan_channels(names)
+        unlisted = self._unlisted_keys(extend, known)
+        exists = {key: self._match_exists(key) for key in unlisted}
+        on_disk = [key for key in unlisted if exists[key]]
+        gone = [key for key in unlisted if not exists[key]]
+        listed = known.union(unlisted)
         paths = self._candidate_paths()
-        new_paths = [path for path in paths if normalize_key(path) not in known]
+        offered = [path for path in paths if normalize_key(path) not in listed]
+        new_paths = on_disk + offered
         self._log.info(
             "Extend Basic Tomes",
             matches_in_header=len(known),
             matches_on_offer=len(paths),
-            matches_new=len(new_paths),
+            matches_new=len(offered),
+            matches_held_but_not_listed=len(unlisted),
             tomes_extended=len(extend),
             tomes_built=len(build),
         )
-        if not new_paths and not build:
+        if unlisted:
+            self._log.warning(
+                "Channel tomes hold matches the header lacks: adding them to it",
+                matches=len(unlisted),
+                matches_gone_from_collection=len(gone),
+            )
+        if not new_paths and not gone and not build:
             self._remove_staging()
             return self._result(names)
 
         header = self._scribe(self._staging_name(_STAGED_HEADER), is_header=True)
         self._seed_header(header, header_state)
+        self._seed_gone(header, gone, extend, names)
         scribes, published = {}, {}
         for channel, state in extend.items():
             scribe = self._scribe(
@@ -651,7 +666,13 @@ class _Build:
         # The tomes to build from scratch visit every match; the others the new ones.
         walk = (list(old_keys) if build else []) + new_paths
         self._walk(
-            walk, header, scribes, staged=staged, published=published, known=known
+            walk,
+            header,
+            scribes,
+            staged=staged,
+            published=published,
+            # A gone match is in the header already (_seed_gone): no row again.
+            known=known.union(gone),
         )
 
         added = len(self._header_keys) - len(old_keys)
@@ -669,7 +690,9 @@ class _Build:
         # Channels first, the header last (see the docstring): a build that stops
         # after a channel is published finds the header still missing its matches.
         for channel in build:
-            self._publish(channel, scribes[channel], names[channel], staged_header=header)
+            self._publish(
+                channel, scribes[channel], names[channel], staged_header=header
+            )
             if channel in built:
                 self._tidy_published(names[channel])
         if added > 0:
@@ -727,16 +750,77 @@ class _Build:
                 build.append(channel)
         return extend, build
 
+    def _unlisted_keys(self, extend, known) -> list:
+        """
+        The matches that finished channel tomes hold and the header lacks, in
+        the order the channels hold them. Only an extension that stopped after
+        committing a channel and before the header leaves any. They are added
+        to the header whatever matches this run is offered: an extension never
+        removes a match, so the tomes keep them (see `_seed_gone`).
+        """
+        unlisted = {}
+        for state in extend.values():
+            for key in state.keys:
+                if key not in known:
+                    unlisted.setdefault(key, None)
+        return list(unlisted)
+
+    def _match_exists(self, key) -> bool:
+        return os.path.isfile(os.path.join(self._ds_root, os.path.normpath(key)))
+
+    def _seed_gone(self, header, gone, extend, names):
+        """
+        Add to the staged header the rows of matches that a channel tome holds
+        and the header lacks, but whose files are gone from the collection.
+        Their rows come from the header copy of a tome that holds them, which
+        is written before that tome's manifest, so it always has them.
+        """
+        if not gone:
+            return
+        wanted = set(gone)
+        rows = {}
+        for channel, state in extend.items():
+            needed = wanted.intersection(state.keys) - set(rows)
+            if needed:
+                rows.update(self._header_copy_rows(names[channel], needed))
+        missing = [key for key in gone if key not in rows]
+        if missing:
+            raise Exception(
+                f"Channel tomes hold {len(missing)} match(es) that the header "
+                f"{self._header_name} lacks, whose files are gone from the "
+                f"collection and whose header rows no header copy has, for example "
+                f"{missing[0]!r}. Restore them, or build again with "
+                f"behavior_if_complete='overwrite'."
+            )
+        for key in gone:
+            self._header_keys.append(key)
+            header.seed([key], prepare_table(rows[key], []))
+
+    def _header_copy_rows(self, name, keys) -> dict:
+        """The header row of each of ``keys`` that the header copy of tome ``name`` has."""
+        copy = self._read_manifest(
+            make_key(["tome", self._ds_type, name, "header", "tome"])
+        )
+        rows = {}
+        for page in (copy or {}).get("pages", []):
+            table = pq.read_table(get_page_path_fs(self._tome_root, "dataframe", page))
+            for key in set(keys) - set(rows):
+                # pylint: disable=no-member
+                found = table.filter(pc.equal(table[HEADER_KEY_COLUMN], key))
+                if found.num_rows > 0:
+                    rows[key] = found.slice(0, 1)
+        return rows
+
     def _seed_header(self, header, state):
         """
         Start the staged header with the rows of the finished one, so that
         the page written is one page of all the matches, joined as a build
         over all of them joins them.
 
-        A page's rows count only for the keys its keyset lists: a build that
-        stopped while it replaced the header (its rows first, then its keyset)
-        leaves rows of matches that the keyset doesn't have yet, and they are
-        read again from the matches.
+        A page's rows count only for the keys its keyset lists. The header is
+        replaced in one atomic step (`_commit_header`), so its rows and keyset
+        agree; the filter is a guard against a page whose rows run ahead of
+        its keyset, whose extra rows are read again from the matches.
         """
         header.extend(state, tome_schemas(self._tome_root, state), rewrite=False)
         for page, keys in zip(state.pages, state.page_keys):
@@ -863,27 +947,15 @@ class _Build:
         """
         Replace the header's page by the staged one, which holds the new rows too.
 
-        A header of one page, number 0, as this builder writes it, stays so:
-        the files of page 0 (its rows, then its keyset, which is the list of
-        matches) are replaced one by one, each whole, as tools that read
-        ``header/keyset_00000`` expect. Any other header gets a new page and
-        a manifest that lists only that one, in one atomic step.
+        The staged page is numbered after the header's pages (`_seed_header`),
+        so its files are moved in beside the old ones, which stay listed, and
+        the manifest that lists only the new page replaces the old one in one
+        atomic step. A stop before that step leaves the old header whole, with
+        files beside it that the next build removes; the readers follow the
+        manifest, never a page file by its name.
         """
         staged = header.manifest
-        if len(state.pages) == 1 and state.pages[0]["number"] == 0:
-            pages = list(state.pages)
-            # The rows first, the keyset (the list of matches) last. A stop between
-            # the two leaves the old list, so the next extension adds the matches
-            # again and rewrites the rows; it never leaves a listed match without rows.
-            for subtype in ("dataframe", "keyset"):
-                replace_file(
-                    get_page_path_fs(self._tome_root, subtype, staged["pages"][0]),
-                    get_page_path_fs(self._tome_root, subtype, pages[0]),
-                )
-        else:
-            pages = [
-                self._move_page(page, self._header_name) for page in staged["pages"]
-            ]
+        pages = [self._move_page(page, self._header_name) for page in staged["pages"]]
         manifest = TomeManifest(
             tome_name=self._header_name, ds_type=self._ds_type, is_header=True
         )
