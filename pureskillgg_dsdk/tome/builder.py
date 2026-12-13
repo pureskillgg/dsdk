@@ -787,10 +787,11 @@ class _Build:
         if missing:
             raise Exception(
                 f"Channel tomes hold {len(missing)} match(es) that the header "
-                f"{self._header_name} lacks, whose files are gone from the "
-                f"collection and whose header rows no header copy has, for example "
-                f"{missing[0]!r}. Restore them, or build again with "
-                f"behavior_if_complete='overwrite'."
+                f"{self._header_name} doesn't list, for example {missing[0]!r}. "
+                f"Their files are gone from the collection, and no channel's "
+                f"header copy has a row for them, so their header rows can't be "
+                f"recovered. Restore the matches to the collection, or build "
+                f"again with behavior_if_complete='overwrite'."
             )
         for key in gone:
             self._header_keys.append(key)
